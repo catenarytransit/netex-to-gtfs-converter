@@ -30,7 +30,8 @@ struct Call {
 fn route_type(mode: &str) -> Option<u8> {
     match mode.trim() {
         "rail" => Some(2),
-        "bus" | "coach" => Some(3),
+        "bus" => Some(3),
+        "coach" => Some(200),
         "water" | "ferry" => Some(4),
         _ => None,
     }
@@ -935,7 +936,7 @@ pub fn export_gtfs(model: &GtfsModel, out_dir: &Path) -> Result<(), Box<dyn std:
 fn separates_modes_and_inherits_line_mode() {
     let path = std::env::temp_dir().join(format!("netex-modes-{}.xml", std::process::id()));
     let mut xml = String::from("<PublicationDelivery>");
-    for mode in ["water", "rail", "bus"] {
+    for mode in ["water", "rail", "bus", "coach"] {
         xml.push_str(&format!(r#"
             <ServiceJourney id="{mode}">
                 <TransportMode>{mode}</TransportMode>
@@ -952,11 +953,11 @@ fn separates_modes_and_inherits_line_mode() {
     let result = parse_netex(&path, "Test", "Europe/Rome");
     std::fs::remove_file(path).unwrap();
     let model = result.unwrap();
-    assert_eq!(model.trips.len(), 5);
-    for (trip, expected) in model.trips.iter().zip([4, 2, 3, 4, 2]) {
+    assert_eq!(model.trips.len(), 6);
+    for (trip, expected) in model.trips.iter().zip([4, 2, 3, 200, 4, 2]) {
         let route = model.routes.iter().find(|r| r.route_id == trip.route_id).unwrap();
         assert_eq!(route.route_type, expected);
     }
     assert_eq!(model.trips[1].route_id, "A_to_B");
-    assert_eq!(model.trips[3].route_id, "L");
+    assert_eq!(model.trips[4].route_id, "L");
 }
