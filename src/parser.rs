@@ -27,6 +27,15 @@ struct Call {
     dep_time: Option<String>,
 }
 
+fn route_type(mode: &str) -> Option<u8> {
+    match mode.trim() {
+        "rail" => Some(2),
+        "bus" | "coach" => Some(3),
+        "water" | "ferry" => Some(4),
+        _ => None,
+    }
+}
+
 pub fn parse_netex(
     path: &Path,
     default_agency_name: &str,
@@ -71,6 +80,9 @@ pub fn parse_netex(
     let mut current_sched_stop_lat = 0.0;
     let mut current_sched_stop_lon = 0.0;
     
+    let mut line_mode = None;
+    let mut journey_mode = None;
+    let mut line_overrides = Vec::new();
     let mut current_line_id = String::new();
     let mut current_line_name = String::new();
 
@@ -171,11 +183,13 @@ pub fn parse_netex(
                     }
                     "Line" => {
                         if let Some(id) = get_attr("id") {
+                            line_mode = None;
                             current_line_id = id;
                         }
                     }
                     "ServiceJourney" | "VehicleJourney" => {
                         if let Some(id) = get_attr("id") {
+                            journey_mode = None;
                             current_vj_id = id;
                             current_vj_line_ref.clear();
                             current_vj_service_id = "default".to_string();
@@ -306,6 +320,11 @@ pub fn parse_netex(
                 let ggparent = if path_stack.len() > 3 { path_stack[path_stack.len() - 4].as_str() } else { "" };
 
                 match name.as_str() {
+                    "TransportMode" => match parent {
+                        "Line" => line_mode = route_type(&text_buf),
+                        "ServiceJourney" | "VehicleJourney" => journey_mode = route_type(&text_buf),
+                        _ => {}
+                    },
                     "DaysOfWeek" => {
                         // Handle both direct and nested DaysOfWeek under DayType
                         if parent == "DayType" || gparent == "DayType" || ggparent == "DayType" {
@@ -500,7 +519,7 @@ pub fn parse_netex(
                                 agency_id: None,
                                 route_short_name: current_line_name.clone(),
                                 route_long_name: current_line_name.clone(),
-                                route_type: 2, // Rail
+                                route_type: line_mode.unwrap_or(2),
                             });
                         }
                     }
@@ -543,7 +562,12 @@ pub fn parse_netex(
                                     .cloned()
                                     .unwrap_or_else(|| end_parent_id.clone());
 
-                                let r_id = format!("{}_to_{}", start_parent_id, end_parent_id);
+                                let mode = journey_mode.unwrap_or(2);
+                                let mut r_id = format!("{}_to_{}", start_parent_id, end_parent_id);
+                                // Preserve existing rail IDs when multiple modes share endpoints.
+                                if mode != 2 {
+                                    r_id.push_str(&format!(":mode:{mode}"));
+                                }
 
                                 // Add route if missing
                                 if !routes.iter().any(|r| r.route_id == r_id) {
@@ -553,7 +577,7 @@ pub fn parse_netex(
                                         agency_id: None,
                                         route_short_name: name.clone(),
                                         route_long_name: name,
-                                        route_type: 2,
+                                        route_type: mode,
                                     });
                                 }
                                 r_id
@@ -572,6 +596,11 @@ pub fn parse_netex(
                         }
 
                         if !current_vj_id.is_empty() {
+                            if !current_vj_line_ref.is_empty() {
+                                if let Some(mode) = journey_mode {
+                                    line_overrides.push((trips.len(), mode, current_vj_operator_id.clone()));
+                                }
+                            }
                             trips.push(Trip {
                                 route_id: synthetic_route_id,
                                 service_id: current_vj_service_id.clone(),
@@ -768,6 +797,34 @@ pub fn parse_netex(
         });
     }
     
+    // Resolve LineRef after parsing so a line can follow its journeys in the XML.
+    let mut route_index: FxHashMap<String, usize> = routes.iter().enumerate()
+        .map(|(i, route)| (route.route_id.clone(), i)).collect();
+    for (trip_index, mode, operator) in line_overrides {
+        let trip = &mut trips[trip_index];
+        let Some(&index) = route_index.get(&trip.route_id) else { continue };
+        let line = &routes[index];
+        if line.route_type == mode {
+            continue;
+        }
+        let id = format!("{}:mode:{mode}", trip.route_id);
+        if !route_index.contains_key(&id) {
+            let variant = Route {
+                route_id: id.clone(),
+                agency_id: None,
+                route_short_name: line.route_short_name.clone(),
+                route_long_name: line.route_long_name.clone(),
+                route_type: mode,
+            };
+            route_index.insert(id.clone(), routes.len());
+            routes.push(variant);
+        }
+        if !operator.is_empty() {
+            line_to_agency.entry(id.clone()).or_insert(operator);
+        }
+        trip.route_id = id;
+    }
+
     // Attach agencies to routes (agency_id) where we know the mapping
     if !agencies.is_empty() {
         for route in &mut routes {
@@ -872,4 +929,34 @@ pub fn export_gtfs(model: &GtfsModel, out_dir: &Path) -> Result<(), Box<dyn std:
     }
 
     Ok(())
+}
+
+#[test]
+fn separates_modes_and_inherits_line_mode() {
+    let path = std::env::temp_dir().join(format!("netex-modes-{}.xml", std::process::id()));
+    let mut xml = String::from("<PublicationDelivery>");
+    for mode in ["water", "rail", "bus"] {
+        xml.push_str(&format!(r#"
+            <ServiceJourney id="{mode}">
+                <TransportMode>{mode}</TransportMode>
+                <Call><StopPointRef ref="A"/></Call>
+                <Call><StopPointRef ref="B"/></Call>
+            </ServiceJourney>"#));
+    }
+    xml.push_str(r#"
+        <VehicleJourney id="boat"><LineRef ref="L"/></VehicleJourney>
+        <ServiceJourney id="train"><TransportMode>rail</TransportMode><LineRef ref="L"/></ServiceJourney>
+        <Line id="L"><Name>Crossing</Name><TransportMode>water</TransportMode></Line>
+    </PublicationDelivery>"#);
+    std::fs::write(&path, xml).unwrap();
+    let result = parse_netex(&path, "Test", "Europe/Rome");
+    std::fs::remove_file(path).unwrap();
+    let model = result.unwrap();
+    assert_eq!(model.trips.len(), 5);
+    for (trip, expected) in model.trips.iter().zip([4, 2, 3, 4, 2]) {
+        let route = model.routes.iter().find(|r| r.route_id == trip.route_id).unwrap();
+        assert_eq!(route.route_type, expected);
+    }
+    assert_eq!(model.trips[1].route_id, "A_to_B");
+    assert_eq!(model.trips[3].route_id, "L");
 }
