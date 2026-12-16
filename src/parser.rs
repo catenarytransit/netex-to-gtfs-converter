@@ -792,7 +792,50 @@ pub fn parse_netex(
         }
     }
 
+    for stop in &mut stops {
+        correct_casalnuovo(stop);
+    }
+
     Ok(GtfsModel { agencies, stops, routes, trips, stop_times, calendars, calendar_dates })
+}
+
+// Trenitalia encoded 40°54′44.94″ N, 14°19′38.42″ E as decimal degrees.
+// Match only the erroneous pair so future upstream corrections take precedence.
+fn correct_casalnuovo(stop: &mut Stop) {
+    if matches!(
+        stop.stop_id.as_str(),
+        "IT::StopPlace:railTRENITALIA:830009043"
+            | "IT::Quay:railTRENITALIA:830009043"
+            | "IT::ScheduledStopPoint:railTRENITALIA:830009043"
+    ) && (stop.stop_lat, stop.stop_lon) == (40.544494, 14.193842)
+    {
+        stop.stop_lat = 40.0 + 54.0 / 60.0 + 44.94 / 3600.0;
+        stop.stop_lon = 14.0 + 19.0 / 60.0 + 38.42 / 3600.0;
+    }
+}
+
+#[test]
+fn corrects_only_the_bad_casalnuovo_coordinates() {
+    for kind in ["StopPlace", "Quay", "ScheduledStopPoint", "Other"] {
+        let mut stop = Stop {
+            stop_id: format!("IT::{kind}:railTRENITALIA:830009043"),
+            stop_name: String::new(),
+            stop_lat: 40.544494,
+            stop_lon: 14.193842,
+            location_type: None,
+            parent_station: None,
+        };
+        correct_casalnuovo(&mut stop);
+        if kind == "Other" {
+            assert_eq!((stop.stop_lat, stop.stop_lon), (40.544494, 14.193842));
+        } else {
+            assert!((stop.stop_lat - 40.91248333).abs() < 1e-7);
+            assert!((stop.stop_lon - 14.32733889).abs() < 1e-7);
+        }
+        stop.stop_lat = 40.912;
+        correct_casalnuovo(&mut stop);
+        assert_eq!(stop.stop_lat, 40.912);
+    }
 }
 
 pub fn export_gtfs(model: &GtfsModel, out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
